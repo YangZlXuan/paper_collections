@@ -32,6 +32,17 @@ from .search import SearchConfig, SearchResult, search_articles, validate_search
 from .updates import UpdateCheckError, UpdateResult, check_for_update
 from .wiley import MIN_WILEY_INTERVAL, WileyConfig, parse_wiley_interval, run_wiley_batch, validate_wiley_config
 
+# SI 下载方式在界面上的显示顺序与说明；实际取值见 wiley.SI_MODES。
+# 顺序即下拉框顺序，把推荐项放在第一位。
+WILEY_SI_MODES = ("auto", "direct", "browser", "off")
+SI_MODE_LABELS = {
+    "auto": "直连失败时自动用浏览器（推荐）",
+    "direct": "只用直连（机构 IP 授权时可用）",
+    "browser": "始终使用浏览器会话",
+    "off": "不下载补充材料",
+}
+SI_MODE_BY_LABEL = {label: key for key, label in SI_MODE_LABELS.items()}
+
 
 ALL_JOURNALS = "全部期刊（该出版社）"
 PASTE_SOURCE_LABEL = "已粘贴 DOI / 文献链接"
@@ -92,6 +103,7 @@ class DownloaderApp(tk.Tk):
         self._search_source_key: tuple[str, str] | None = None
         self._search_defaults: dict[str, str] = {}
         self._busy = False
+        self._si_session_busy = False
         self._closing = False
         self._generation = 0
         self._parsed: ParseResult | None = None
@@ -135,6 +147,15 @@ class DownloaderApp(tk.Tk):
         self._springer_supplements = self.supplements_var.get()
         self._elsevier_supplements = self._preferences.get("elsevier_include_supplements", "true").lower() != "false"
         self._wiley_supplements = self._preferences.get("wiley_include_supplements", "true").lower() != "false"
+        # 旧版本把 direct 作为默认值写进设置，用户并未主动选择；本版改为 auto，
+        # 让被 Cloudflare 拦截的 SI 能自动改用浏览器会话。
+        saved_si_mode = self._preferences.get("wiley_si_mode", "").strip().lower()
+        if not self._preferences.get("wiley_si_mode_migrated"):
+            saved_si_mode = "auto"
+        self.si_mode_var = tk.StringVar(value=saved_si_mode if saved_si_mode in WILEY_SI_MODES else "auto")
+        self.si_mode_label_var = tk.StringVar(value=SI_MODE_LABELS[self.si_mode_var.get()])
+        self.si_proxy_var = tk.StringVar(value=self._preferences.get("wiley_si_proxy", ""))
+        self.si_hint_var = tk.StringVar(value="")
         self._last_publisher_id: str | None = None
         try:
             saved_interval = parse_request_interval(self._preferences.get("request_interval", MIN_REQUEST_INTERVAL))
@@ -414,6 +435,20 @@ class DownloaderApp(tk.Tk):
         self.interval_combo.grid(row=7, column=1, sticky="ew", padx=(0, 20), pady=(8, 0))
         ttk.Label(settings, textvariable=self.interval_hint_var, style="Muted.TLabel").grid(row=7, column=2, columnspan=3, sticky="w", pady=(8, 0))
 
+        # Wiley 专用：SI 下载方式与代理。端口在不同机器上不同，因此留空即自动探测。
+        self.si_mode_label = ttk.Label(settings, text="Wiley 补充材料", style="Card.TLabel")
+        self.si_mode_label.grid(row=8, column=0, sticky="w", padx=(0, 12), pady=(8, 0))
+        self.si_mode_combo = ttk.Combobox(settings, textvariable=self.si_mode_label_var,
+                                          values=[SI_MODE_LABELS[key] for key in WILEY_SI_MODES],
+                                          state="readonly")
+        self.si_mode_combo.grid(row=8, column=1, columnspan=2, sticky="ew", padx=(0, 8), pady=(8, 0))
+        self.si_mode_combo.bind("<<ComboboxSelected>>", lambda _event: self._sync_si_mode())
+        self.si_proxy_entry = ttk.Entry(settings, textvariable=self.si_proxy_var)
+        self.si_proxy_entry.grid(row=8, column=3, sticky="ew", padx=(0, 8), pady=(8, 0))
+        self.si_session_button = ttk.Button(settings, text="获取 SI 访问权限", command=self._acquire_si_session)
+        self.si_session_button.grid(row=8, column=4, sticky="ew", pady=(8, 0))
+        ttk.Label(settings, textvariable=self.si_hint_var, style="Muted.TLabel", wraplength=740).grid(row=9, column=0, columnspan=5, sticky="w", pady=(6, 0))
+
         progress = ttk.Frame(self._content, padding=(18, 0))
         self._progress_panel = progress
         progress.grid(row=1, column=0, sticky="ew", pady=(8, 0))
@@ -544,7 +579,41 @@ class DownloaderApp(tk.Tk):
             self.publisher_hint_var.set(f"已收录 {len(publisher.journals)} 本期刊。该出版社尚未实现下载，仍可导入、预览和导出列表。")
             self.access_hint_var.set("当前出版社尚未实现下载")
         self._refresh_import_rows()
+        self._refresh_si_controls()
         self._update_start_state()
+
+    def _sync_si_mode(self) -> None:
+        """把下拉框的显示文案同步回内部取值，并刷新提示。"""
+        selected = self.si_mode_combo.get()
+        self.si_mode_var.set(SI_MODE_BY_LABEL.get(selected, "auto"))
+        self._refresh_si_controls()
+
+    def _refresh_si_controls(self) -> None:
+        """Wiley 才显示 SI 会话控件；其他出版社置灰并清空提示。"""
+        if not hasattr(self, "si_mode_combo"):
+            return
+        wiley = self._selected_publisher().id == "wiley"
+        mode = self.si_mode_var.get()
+        state = "normal" if wiley and not self._busy else "disabled"
+        self.si_mode_combo.configure(state="readonly" if wiley and not self._busy else "disabled")
+        self.si_mode_label_var.set(SI_MODE_LABELS.get(mode, SI_MODE_LABELS["auto"]))
+        needs_session = wiley and mode in {"auto", "browser"}
+        self.si_proxy_entry.configure(state=state if needs_session else "disabled")
+        self.si_session_button.configure(state=state if needs_session else "disabled")
+        if not wiley:
+            self.si_hint_var.set("")
+            return
+        if mode == "off":
+            self.si_hint_var.set("不下载补充材料，只下载正文 PDF。")
+            return
+        if mode == "direct":
+            self.si_hint_var.set("只用机构网络直连下载 SI；被 Cloudflare 拦截时该篇 SI 记为失败。")
+            return
+        proxy = self.si_proxy_var.get().strip()
+        detail = f"使用代理 {proxy}" if proxy else "代理留空则自动探测（7897、7890、10809 等常见端口）"
+        self.si_hint_var.set(
+            f"{detail}；需要时自动打开 Chrome/Edge 完成 Wiley 安全校验，约 3–10 秒。"
+            "端口随机器不同，留空即可自动识别。")
 
     def _journal_focus(self, _event: object = None) -> None:
         if not self._busy:
@@ -865,6 +934,32 @@ class DownloaderApp(tk.Tk):
         if path:
             self.cookie_var.set(path)
 
+    def _acquire_si_session(self) -> None:
+        """在后台线程里获取 Wiley SI 访问权限，避免阻塞界面。"""
+        if self._busy or self._si_session_busy:
+            return
+        self._si_session_busy = True
+        self.si_session_button.configure(state="disabled")
+        self._log("正在获取 Wiley SI 访问权限，浏览器窗口会自动打开并关闭…")
+
+        def work() -> None:
+            from . import cf_browser, cf_session
+
+            try:
+                proxy = cf_browser.resolve_proxy(self.si_proxy_var.get().strip())
+                result = cf_browser.acquire(proxy=proxy)
+                if result.ok:
+                    cf_session.save(result.session)
+                    self._events.put(("si_session", f"SI 访问权限已获取（{cf_session.describe(result.session)}）。"))
+                else:
+                    self._events.put(("si_session", f"获取失败：{result.reason}"))
+            except (OSError, ValueError) as exc:
+                self._events.put(("si_session", f"获取失败：{exc}"))
+            except Exception as exc:
+                self._events.put(("si_session", f"获取失败（{type(exc).__name__}）。"))
+
+        threading.Thread(target=work, name="si-session", daemon=True).start()
+
     def _show_access_settings(self) -> None:
         if self._busy:
             return
@@ -1026,7 +1121,10 @@ class DownloaderApp(tk.Tk):
                                         api_key=self.api_key_var.get().strip(), insttoken=self.insttoken_var.get().strip())
                 validate_elsevier_config(config)
             elif publisher.id == "wiley":
-                config = WileyConfig(**common_config, include_supplements=self.supplements_var.get(), api_key=self.wiley_api_key_var.get().strip())
+                config = WileyConfig(**common_config, include_supplements=self.supplements_var.get(),
+                                     api_key=self.wiley_api_key_var.get().strip(),
+                                     si_mode=self.si_mode_var.get(),
+                                     si_proxy=self.si_proxy_var.get().strip())
                 validate_wiley_config(config)
             else:
                 config = DownloadConfig(**common_config,
@@ -1084,6 +1182,7 @@ class DownloaderApp(tk.Tk):
         self.supplements_check.configure(state="normal" if not value and self._selected_publisher().id in {"springer", "elsevier", "wiley"} else "disabled")
         self.parse_button.configure(text={"paste": "重新解析", "search": "重新检索"}.get(self._source_mode, "解析文件"))
         self.cancel_button.configure(state="normal" if value and downloading else "disabled")
+        self._refresh_si_controls()
         self._update_start_state()
 
     def _cancel_download(self) -> None:
@@ -1149,6 +1248,11 @@ class DownloaderApp(tk.Tk):
                     self.progress_text_var.set(f"{index} / {total}")
                 elif kind == "log":
                     self._log(event[1])
+                elif kind == "si_session":
+                    self._si_session_busy = False
+                    self._log(event[1])
+                    self.status_var.set(event[1])
+                    self._refresh_si_controls()
                 elif kind == "finished":
                     self._finish_batch(event[1])
                 elif kind == "download_error":
@@ -1442,6 +1546,9 @@ class DownloaderApp(tk.Tk):
                 "include_supplements": "true" if (self.supplements_var.get() if self._selected_publisher().id == "springer" else self._springer_supplements) else "false",
                 "elsevier_include_supplements": "true" if (self.supplements_var.get() if self._selected_publisher().id == "elsevier" else self._elsevier_supplements) else "false",
                 "wiley_include_supplements": "true" if (self.supplements_var.get() if self._selected_publisher().id == "wiley" else self._wiley_supplements) else "false",
+                "wiley_si_mode": self.si_mode_var.get(),
+                "wiley_si_mode_migrated": "1",
+                "wiley_si_proxy": self.si_proxy_var.get().strip(),
                 "request_interval": f"{interval:g}",
                 "wiley_request_interval": f"{wiley_interval:g}",
             })

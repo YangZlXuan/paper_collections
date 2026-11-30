@@ -98,6 +98,17 @@ class WileySupplementTests(unittest.TestCase):
             summary = wl.run_wiley_batch(records or [REFERENCE], self.config, **kwargs)
         return summary, session
 
+    def run_anie_with_403(self, file_routes):
+        """两个候选都返回 403，验证 AccessDenied 类型被保留（auto 模式依赖它回退）。"""
+        reference = ArticleReference(doi=ANIE_DOI)
+        routes = {
+            wl._metadata_endpoint(ANIE_DOI): [metadata(doi=ANIE_DOI, journal="Angewandte Chemie International Edition")],
+            wl._endpoint(reference): [response(PDF)],
+            **file_routes,
+        }
+        summary, session = self.run_fake(routes, [reference])
+        return summary, session
+
     def base(self, items=()):
         return {META: [metadata()], ENDPOINT: [response(PDF)], XML_URL: [xml_response(items)], REVERSE_URL: [reverse_response()]}
 
@@ -156,6 +167,53 @@ class WileySupplementTests(unittest.TestCase):
         self.assertEqual(urls, [ANIE_MODERN])
         self.assertTrue(summary.stop_reason)
         self.assertTrue(Path(summary.results[0].file_path).exists())
+
+    def test_anie_all_candidates_denied_keeps_access_denied_type(self):
+        """两个候选都被 Cloudflare 拒绝时，必须抛 AccessDenied 而不是汇总 ValueError。
+
+        auto 模式依赖这个类型决定是否改用浏览器会话；退化成 ValueError 会让回退
+        永远不触发，表现为「勾了自动用浏览器却仍然没有 SI」。
+        """
+        candidates = [
+            {"asset_key": "a", "component_doi": "", "parent_doi": ANIE_DOI, "title": "",
+             "url": "", "source": "", "metadata_url": "", "mimetype": "application/pdf",
+             "request_url": ANIE_MODERN, "file": "a.pdf", "status": "pending",
+             "bytes": 0, "sha256": ""},
+            {"asset_key": "b", "component_doi": "", "parent_doi": ANIE_DOI, "title": "",
+             "url": "", "source": "", "metadata_url": "", "mimetype": "application/pdf",
+             "request_url": ANIE_LEGACY, "file": "b.pdf", "status": "pending",
+             "bytes": 0, "sha256": ""},
+        ]
+        client = wl._Client(FakeSession({}), self.config, threading.Event())
+        with patch.object(si, "download", side_effect=wl.AccessDenied("HTTP 403")):
+            with self.assertRaises(wl.AccessDenied) as caught:
+                si.fetch_attachment(client, candidates, self.output, {})
+        self.assertIn("第 2 个文件名", str(caught.exception))
+
+    def test_anie_mixed_failures_stay_value_error(self):
+        """内容损坏之类的非访问类失败不应被误判为需要浏览器会话。"""
+        candidates = [
+            {"asset_key": "a", "component_doi": "", "parent_doi": ANIE_DOI, "title": "",
+             "url": "", "source": "", "metadata_url": "", "mimetype": "application/pdf",
+             "request_url": ANIE_MODERN, "file": "a.pdf", "status": "pending",
+             "bytes": 0, "sha256": ""},
+        ]
+        client = wl._Client(FakeSession({}), self.config, threading.Event())
+        with patch.object(si, "download", side_effect=ValueError("补充材料 PDF 不完整。")):
+            with self.assertRaises(ValueError):
+                si.fetch_attachment(client, candidates, self.output, {})
+
+    def test_single_candidate_denial_propagates_access_denied(self):
+        candidates = [
+            {"asset_key": "a", "component_doi": "", "parent_doi": ANIE_DOI, "title": "",
+             "url": "", "source": "", "metadata_url": "", "mimetype": "application/pdf",
+             "request_url": ANIE_MODERN, "file": "a.pdf", "status": "pending",
+             "bytes": 0, "sha256": ""},
+        ]
+        client = wl._Client(FakeSession({}), self.config, threading.Event())
+        with patch.object(si, "download", side_effect=wl.AccessDenied("HTTP 403")):
+            with self.assertRaises(wl.AccessDenied):
+                si.fetch_attachment(client, candidates, self.output, {})
 
     def test_xml_si_docx_download_preserves_pdf_and_uses_no_token(self):
         routes = self.base([component()])

@@ -25,8 +25,9 @@ def self_test(destination: Path) -> None:
     from paper_downloader.doi_parser import extract_dois, parse_doi_file, parse_reference_text
     from paper_downloader.downloader import DownloadConfig, MIN_REQUEST_INTERVAL, article_url
     from paper_downloader.elsevier import ElsevierConfig, validate_elsevier_config
-    from paper_downloader.wiley import WileyConfig, validate_wiley_config, MIN_WILEY_INTERVAL
+    from paper_downloader.wiley import WileyConfig, validate_wiley_config, MIN_WILEY_INTERVAL, parse_si_mode
     from paper_downloader.wiley_supplements import parse_components
+    from paper_downloader import cf_browser, cf_session, wiley_si_cf
     from paper_downloader.credentials import _crypt
     from paper_downloader.updates import LATEST_RELEASE_API, parse_version
     from paper_downloader.search import SearchConfig, validate_search_config
@@ -46,7 +47,14 @@ def self_test(destination: Path) -> None:
     wiley_config = WileyConfig(email="", output_dir=destination.parent, api_key="synthetic-wiley-token-for-offline-self-test")
     validate_wiley_config(wiley_config)
     assert wiley_config.interval == MIN_WILEY_INTERVAL == 10.0 and wiley_config.include_supplements
+    assert wiley_config.si_mode == "direct" and wiley_config.si_proxy == ""
     assert wiley_config.api_key not in repr(wiley_config)
+    for mode in ("direct", "auto", "browser", "off"):
+        assert parse_si_mode(mode) == mode
+    assert cf_session.CfSession(cookies={"cf_clearance": "x"}, user_agent="ua").has_clearance
+    assert not cf_session.is_usable(None, proxy="")[0]
+    assert wiley_si_cf.build_session(cf_session.CfSession(cookies={"cf_clearance": "x"},
+                                                          user_agent="ua")).trust_env is False
     assert parse_components(
         b"<crossref><journal><journal_article><doi_data><doi>10.1002/test-import</doi>"
         b"</doi_data></journal_article></journal></crossref>", "10.1002/test-import"
@@ -116,6 +124,11 @@ def self_test(destination: Path) -> None:
         "wiley_supplements_source": "Wiley filename patterns for numeric 10.1002/anie DOIs, Crossref metadata for other DOIs",
         "wiley_crossref_parser": True,
         "wiley_supplements_default": wiley_config.include_supplements,
+        "wiley_si_modes": ["auto", "direct", "browser", "off"],
+        "wiley_si_mode_default": "auto",
+        "wiley_si_mode_library_default": wiley_config.si_mode,
+        "wiley_si_environment": cf_browser.environment_report(),
+        "wiley_si_session_file": str(cf_session.session_path()),
         "wiley_minimum_request_interval_seconds": MIN_WILEY_INTERVAL,
         "wiley_credential_environment": "WileyKey",
         "elsevier_supplements_supported": True,

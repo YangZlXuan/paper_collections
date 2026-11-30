@@ -372,7 +372,7 @@ def _validate(path: Path, suffix: str, prefix: bytes, client: wl._Client) -> Non
     if _looks_html(prefix):
         raise AccessDenied("附件地址返回 HTML 登录或错误页面。")
     if suffix == ".pdf" or prefix.startswith(b"%PDF-"):
-        if not is_valid_pdf(path):
+        if not is_valid_pdf(path, max_size=wl._MAX_SI_FILE):
             raise ValueError("补充材料 PDF 不完整。")
     elif suffix in {".zip", ".docx", ".xlsx", ".pptx"} or prefix.startswith(b"PK\x03\x04"):
         _validate_archive(path, suffix if suffix in {".docx", ".xlsx", ".pptx"} else ".zip", client.event)
@@ -409,16 +409,16 @@ def download(client: wl._Client, descriptor: dict, target: Path) -> dict:
                         raise AccessDenied("附件地址返回 HTML 登录或错误页面。")
                     raw_length = response.headers.get("Content-Length", "")
                     expected = int(raw_length) if raw_length.isdigit() else None
-                    if expected is not None and expected > wl._MAX_FILE:
-                        raise ValueError("补充材料超过 150 MB。")
+                    if expected is not None and expected > wl._MAX_SI_FILE:
+                        raise ValueError(f"补充材料超过 {wl._MAX_SI_FILE // 1048576} MB。")
                     size, digest, prefix = 0, hashlib.sha256(), b""
                     for chunk in response.iter_content(128 * 1024):
                         _check_cancel(client.event)
                         if not chunk:
                             continue
                         size += len(chunk)
-                        if size > wl._MAX_FILE:
-                            raise ValueError("补充材料超过 150 MB。")
+                        if size > wl._MAX_SI_FILE:
+                            raise ValueError(f"补充材料超过 {wl._MAX_SI_FILE // 1048576} MB。")
                         prefix = (prefix + chunk)[:4096]
                         if _looks_html(prefix):
                             raise AccessDenied("附件内容是 HTML 登录或错误页面。")
@@ -462,13 +462,22 @@ def fetch_attachment(client: wl._Client, candidates: list[dict], directory: Path
             return asset
 
     errors = []
+    last_access_denied: AccessDenied | None = None
     for item in candidates:
         try:
             return download(client, item, directory / item["file"])
         except (DownloadCancelled, wl._BatchStopped):
             raise
-        except (AccessDenied, ValueError, OSError, requests.RequestException) as exc:
+        except AccessDenied as exc:
+            # 保留访问受限的异常类型：调用方据此判断可以改用浏览器会话重试。
+            last_access_denied = exc
             if len(candidates) == 1:
                 raise
             errors.append(f"第 {len(errors) + 1} 个文件名：{wl._safe_error(exc, client.config)}")
+        except (ValueError, OSError, requests.RequestException) as exc:
+            if len(candidates) == 1:
+                raise
+            errors.append(f"第 {len(errors) + 1} 个文件名：{wl._safe_error(exc, client.config)}")
+    if last_access_denied is not None:
+        raise AccessDenied("；".join(errors))
     raise ValueError("；".join(errors))

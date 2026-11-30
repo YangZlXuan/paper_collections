@@ -40,6 +40,8 @@ _PDF_HOSTS = {_API_HOST, "onlinelibrary.wiley.com", "alm.wiley.com"}
 _SUPPLEMENT_HOSTS = _PDF_HOSTS | {"advanced.onlinelibrary.wiley.com"}
 _MAX_METADATA = 4 * 1024 * 1024
 _MAX_FILE = 150 * 1024 * 1024
+# 补充材料上限高于正文：Wiley 的高分辨图 SI 常见 150–200 MB（实测最大 192 MB）。
+_MAX_SI_FILE = 400 * 1024 * 1024
 _MAX_RETRY_WAIT = 60.0
 _REDIRECTS = {301, 302, 303, 307, 308}
 _TRANSIENT = {500, 502, 503, 504}
@@ -55,6 +57,13 @@ class WileyConfig(DownloadConfig):
     interval: float = MIN_WILEY_INTERVAL
     include_supplements: bool = True
     api_key: str = field(default="", repr=False)
+    # SI 下载方式：direct 只走直连（库调用默认，保持向后兼容）；
+    # auto 直连被拒绝时改用浏览器会话；browser 只用浏览器会话；off 不下载 SI。
+    # 图形界面的默认值是 auto，见 gui.SI_MODE_LABELS 的顺序。
+    si_mode: str = "direct"
+    # 留空表示按 cf_browser.proxy_candidates() 自动探测，不写死端口。
+    si_proxy: str = ""
+    si_session_path: str = ""
 
 
 class _BatchStopped(AccessDenied):
@@ -82,10 +91,22 @@ def validate_wiley_config(config: WileyConfig) -> None:
     if any(ord(char) < 33 or ord(char) > 126 for char in config.api_key.strip()):
         raise ValueError("Wiley TDM Token 格式无效，请检查空格或换行。")
     parse_wiley_interval(config.interval)
+    parse_si_mode(config.si_mode)
     if isinstance(config.timeout, bool) or not isinstance(config.timeout, Number) or not math.isfinite(config.timeout) or not 1 <= config.timeout <= 300:
         raise ValueError("网络超时须为 1–300 秒。")
     if isinstance(config.retries, bool) or not isinstance(config.retries, int) or not 0 <= config.retries <= 5:
         raise ValueError("重试次数须为 0–5 次。")
+
+
+SI_MODES = ("direct", "auto", "browser", "off")
+
+
+def parse_si_mode(value: object) -> str:
+    """校验 SI 下载方式；未知值视为配置错误，避免静默改变下载行为。"""
+    text = str(value or "").strip().lower()
+    if text not in SI_MODES:
+        raise ValueError("SI 下载方式须为 direct、auto、browser 或 off。")
+    return text
 
 
 def _wait(event: threading.Event, seconds: float) -> None:
@@ -160,6 +181,12 @@ class _Client:
         self.interval = parse_wiley_interval(config.interval)
         self.last_request: float | None = None
         self.stop_reason = ""
+        # 浏览器通道的批次级状态：代理只解析一次；采集失败后按退避冷却重试，
+        # 而不是整批放弃——Cloudflare 校验偶发超时很常见，一次失败不该毁掉剩余文献。
+        self.si_proxy_cache: str | None = None
+        self.si_browser_failures = 0
+        self.si_browser_next_try = 0.0
+        self.si_browser_last_reason = ""
 
     def _retry_delay(self, response: requests.Response, attempt: int) -> float:
         raw = response.headers.get("Retry-After", "")
@@ -382,17 +409,115 @@ def _reuse_pdf(client: _Client, doi: str, endpoint: str, target: Path, previous:
             "status": "exists", "bytes": size, "sha256": digest}
 
 
-def _process(client: _Client, reference: ArticleReference) -> DownloadResult:
+def _si_session(client: _Client, doi: str, on_log: Callable[[str], None] | None = None) -> "object":
+    """取得可用的 Cloudflare 会话；必要时启动浏览器采集一次。
+
+    会话失效（超时、代理变更、网络出口变更）时自动重新采集。失败抛 AccessDenied，
+    由调用方降级为「只下正文」。
+
+    采集失败不能一票否决整批：Cloudflare 校验偶发超时很常见，因此按指数退避冷却，
+    冷却结束后允许再次尝试。只有环境类失败（未装浏览器、缺少 websocket）才立即
+    整批放弃，因为重试也不会改变结果。
+    """
+    from . import cf_browser, cf_session
+
+    config = client.config
+    path = Path(config.si_session_path) if config.si_session_path else None
+    # 端口扫描有几百毫秒开销，同一批次内只解析一次。
+    if client.si_proxy_cache is None:
+        client.si_proxy_cache = cf_browser.resolve_proxy(config.si_proxy)
+    proxy = client.si_proxy_cache
+    saved = cf_session.load(path)
+    usable, reason = cf_session.is_usable(saved, proxy=proxy)
+    if usable:
+        if on_log:
+            on_log(f"复用 SI 访问会话（{cf_session.describe(saved)}）。")
+        return saved
+
+    now = time.monotonic()
+    if now < client.si_browser_next_try:
+        # 永久性失败用 inf 表示：环境不满足，本批次不再尝试。
+        if client.si_browser_next_try == float("inf"):
+            raise AccessDenied(client.si_browser_last_reason or "浏览器通道不可用。")
+        wait = max(1, int(client.si_browser_next_try - now))
+        raise AccessDenied(f"浏览器会话获取失败后冷却中，约 {wait} 秒后重试。")
+    if on_log:
+        on_log(f"{reason}正在通过浏览器获取…")
+    result = cf_browser.acquire(doi, proxy=proxy, on_log=on_log)
+    if not result.ok:
+        client.si_browser_last_reason = result.reason
+        if not result.transient:
+            # 未安装浏览器、缺少依赖等：整批都不可能成功，立即停止重试。
+            client.si_browser_next_try = float("inf")
+            raise AccessDenied(result.reason)
+        client.si_browser_failures += 1
+        # 30 秒、60 秒、120 秒……最多冷却 10 分钟，避免每篇都等满超时。
+        delay = min(600.0, 30.0 * (2 ** (client.si_browser_failures - 1)))
+        client.si_browser_next_try = time.monotonic() + delay
+        raise AccessDenied(f"{result.reason}（{int(delay)} 秒后重试）")
+    client.si_browser_failures = 0
+    client.si_browser_next_try = 0.0
+    try:
+        cf_session.save(result.session, path)
+    except (OSError, ValueError):
+        # 保存失败不影响本次下载，只是下次仍需重新采集。
+        if on_log:
+            on_log("SI 访问会话无法保存到磁盘，本次下载继续。")
+    return result.session
+
+
+def _fetch_via_browser(client: _Client, candidates: list[dict], directory: Path,
+                       on_log: Callable[[str], None] | None = None) -> dict:
+    """用浏览器会话下载 SI。
+
+    先用文章页上的真实链接；页面上没有可解析的链接时，才退回调用方按 DOI 推断的
+    文件名。会话失效（403）时刷新一次再试。
+    """
+    from . import wiley_si_cf
+
+    doi = candidates[0].get("parent_doi", "")
+    session = _si_session(client, doi, on_log)
+
+    def attempt(current) -> dict:
+        try:
+            discovered = wiley_si_cf.discover(
+                current, doi, timeout=min(60.0, client.config.timeout))
+        except (OSError, requests.RequestException):
+            discovered = []
+        if discovered:
+            if on_log:
+                names = ", ".join(item["file"] for item in discovered[:3])
+                on_log(f"从文章页找到 {len(discovered)} 个附件（{names}）。")
+            return wiley_si_cf.fetch_attachment(current, discovered, directory, event=client.event)
+        if on_log:
+            on_log("文章页未列出附件链接，改按 DOI 推断文件名。")
+        return wiley_si_cf.fetch_attachment(current, candidates, directory, event=client.event)
+
+    try:
+        return attempt(session)
+    except AccessDenied:
+        if on_log:
+            on_log("SI 访问会话已失效，重新获取后重试。")
+        from . import cf_session
+
+        cf_session.clear(Path(client.config.si_session_path) if client.config.si_session_path else None)
+        return attempt(_si_session(client, doi, on_log))
+
+
+def _process(client: _Client, reference: ArticleReference,
+             on_log: Callable[[str], None] | None = None) -> DownloadResult:
     from . import wiley_supplements as si
+    si_mode = parse_si_mode(client.config.si_mode)
+    si_enabled = client.config.include_supplements and si_mode != "off"
     result = DownloadResult(doi=reference.doi, pii=reference.pii, reference_key=reference.key,
-                            status="failed", supplements_status="" if client.config.include_supplements else "disabled")
+                            status="failed", supplements_status="" if si_enabled else "disabled")
     directory = Path(client.config.output_dir) / ("wiley_" + paper_directory_name(reference.key))
     path = directory / "manifest.json"
     record = {"schema_version": 2, "publisher": "Wiley", "reference_key": reference.key,
               "doi": reference.doi, "title": "", "journal": "", "status": "in_progress", "pdf": None,
-              "include_supplements": client.config.include_supplements, "supplements_status": result.supplements_status,
+              "include_supplements": si_enabled, "supplements_status": result.supplements_status,
               "supplements": [], "assets": {},
-              "supplement_discovery": {"status": "not_attempted" if client.config.include_supplements else "disabled"},
+              "supplement_discovery": {"status": "not_attempted" if si_enabled else "disabled"},
               "errors": []}
     main_status = "failed"
     discovery_started = False
@@ -438,7 +563,7 @@ def _process(client: _Client, reference: ArticleReference) -> DownloadResult:
                              "bytes": 0, "sha256": "", "error": message}
             record["errors"].append(message)
             _save_manifest(path, record)
-        if client.config.include_supplements:
+        if si_enabled:
             discovery_started = True
             try:
                 groups, discovery = si.discover(client, doi, data["_crossref"])
@@ -471,7 +596,23 @@ def _process(client: _Client, reference: ArticleReference) -> DownloadResult:
                     manual_total += 1
                     continue
                 try:
-                    asset = si.fetch_attachment(client, candidates, directory, old_assets)
+                    try:
+                        if si_mode == "browser":
+                            asset = _fetch_via_browser(client, candidates, directory, on_log)
+                        else:
+                            asset = si.fetch_attachment(client, candidates, directory, old_assets)
+                    except (DownloadCancelled, _BatchStopped):
+                        # 限流或取消必须终止整批，不能当作单篇失败去回退。
+                        raise
+                    except AccessDenied as exc:
+                        # auto 模式：直连被拒绝（典型是被 Cloudflare 拦截）时改用浏览器会话。
+                        # 这里只认 AccessDenied；内容损坏、HTML 页面等其他失败回退也没有意义。
+                        # wiley_supplements.fetch_attachment 已在多候选全部被拒时保留该类型。
+                        if si_mode != "auto":
+                            raise
+                        if on_log:
+                            on_log(f"直连下载 SI 被拒绝（{_safe_error(exc, client.config)}），改用浏览器会话重试。")
+                        asset = _fetch_via_browser(client, candidates, directory, on_log)
                 except DownloadCancelled:
                     record["supplements"][index].update({"status": "cancelled", "error": "用户取消下载。"})
                     raise
@@ -509,7 +650,7 @@ def _process(client: _Client, reference: ArticleReference) -> DownloadResult:
         result.error = "；".join(dict.fromkeys(record["errors"]))[:3000]
     except DownloadCancelled:
         result.status, result.error = "cancelled", "用户取消下载。"
-        if client.config.include_supplements:
+        if si_enabled:
             result.supplements_status = "cancelled"
     except AccessDenied as exc:
         result.status = "partial" if result.file_path or result.supplements_downloaded + result.supplements_existing else "access_denied"
@@ -557,7 +698,7 @@ def run_wiley_batch(records: list[ArticleReference], config: WileyConfig,
                 break
             if on_log:
                 on_log(f"[{index}/{len(records)}] Wiley 正在处理 {_redact(reference.key, config)}")
-            result = _process(client, reference)
+            result = _process(client, reference, on_log)
             writer.writerow(asdict(result))
             handle.flush()
             summary.results.append(result)

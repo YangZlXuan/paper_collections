@@ -181,14 +181,20 @@ def _asset_filename(url: str) -> str:
     return f"SI_{hashlib.sha256(url.encode('utf-8')).hexdigest()[:20]}{suffix if suffix in valid else '.bin'}"
 
 
-def is_valid_pdf(path: Path) -> bool:
+def is_valid_pdf(path: Path, max_size: int | None = None) -> bool:
+    """校验 PDF 文件头与结尾标记。
+
+    ``max_size`` 允许调用方放宽上限：补充材料里的高分辨图 PDF 常超过正文的
+    150 MB 限制（实测最大 192 MB），用正文上限会把合法附件判成损坏。
+    """
+    limit = _MAX_FILE if max_size is None else max_size
     try:
         with path.open("rb") as handle:
             if handle.read(5) != b"%PDF-":
                 return False
             handle.seek(0, 2)
             size = handle.tell()
-            if size < 15 or size > _MAX_FILE:
+            if size < 15 or size > limit:
                 return False
             handle.seek(max(0, size - 4096))
             return b"%%EOF" in handle.read()
