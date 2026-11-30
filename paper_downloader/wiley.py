@@ -467,15 +467,19 @@ def _si_session(client: _Client, doi: str, on_log: Callable[[str], None] | None 
 
 
 def _fetch_via_browser(client: _Client, candidates: list[dict], directory: Path,
-                       on_log: Callable[[str], None] | None = None) -> dict:
+                       on_log: Callable[[str], None] | None = None,
+                       doi: str = "") -> dict:
     """用浏览器会话下载 SI。
 
-    先用文章页上的真实链接；页面上没有可解析的链接时，才退回调用方按 DOI 推断的
-    文件名。会话失效（403）时刷新一次再试。
+    优先用文章页上的真实链接；页面上没有可解析的链接时，才退回调用方按 DOI 推断的
+    文件名。``candidates`` 可以为空——很多 Wiley 期刊的 SI 未在 Crossref 注册，
+    此时完全依赖页面发现。会话失效（403）时刷新一次再试。
     """
     from . import wiley_si_cf
 
-    doi = candidates[0].get("parent_doi", "")
+    doi = doi or (candidates[0].get("parent_doi", "") if candidates else "")
+    if not doi:
+        raise ValueError("缺少 DOI，无法获取补充材料。")
     session = _si_session(client, doi, on_log)
 
     def attempt(current) -> dict:
@@ -489,6 +493,8 @@ def _fetch_via_browser(client: _Client, candidates: list[dict], directory: Path,
                 names = ", ".join(item["file"] for item in discovered[:3])
                 on_log(f"从文章页找到 {len(discovered)} 个附件（{names}）。")
             return wiley_si_cf.fetch_attachment(current, discovered, directory, event=client.event)
+        if not candidates:
+            raise ValueError("文章页没有列出可下载的补充材料。")
         if on_log:
             on_log("文章页未列出附件链接，改按 DOI 推断文件名。")
         return wiley_si_cf.fetch_attachment(current, candidates, directory, event=client.event)
@@ -634,6 +640,32 @@ def _process(client: _Client, reference: ArticleReference,
                         result.supplements_downloaded += 1
                     record["supplements"][index] = asset
                     record["assets"][asset["url"]] = asset
+                _save_manifest(path, record)
+            if not groups and si_mode in {"auto", "browser"}:
+                # Crossref 没有给出任何候选。很多 Wiley 期刊的 SI 根本没在 Crossref
+                # 注册（Advanced Functional Materials 就是如此），此时只能从文章页
+                # 发现；不补这一步的话，auto/browser 模式会直接判定「没有附件」。
+                try:
+                    asset = _fetch_via_browser(client, [], directory, on_log, doi=doi)
+                except (DownloadCancelled, _BatchStopped):
+                    raise
+                except (AccessDenied, ValueError, OSError, requests.RequestException) as exc:
+                    result.supplements_failed = 1
+                    result.supplements_status = "incomplete"
+                    record["errors"].append("补充材料: " + _safe_error(exc, client.config))
+                else:
+                    result.supplements_total = 1
+                    result.supplements_status = "complete"
+                    record["supplements"] = [{key: value for key, value in asset.items()
+                                              if key != "request_url"}]
+                    record["assets"][asset["url"]] = asset
+                    if asset["status"] == "exists":
+                        result.supplements_existing += 1
+                    else:
+                        result.supplements_downloaded += 1
+                    # 页面发现成功时，"Crossref 未检索到" 这条提示会误导用户。
+                    record["errors"] = [item for item in record["errors"]
+                                        if "Crossref 未检索到" not in item]
                 _save_manifest(path, record)
             if groups:
                 if manual_total:
