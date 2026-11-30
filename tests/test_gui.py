@@ -837,7 +837,7 @@ class GuiWorkflowTests(unittest.TestCase):
         self.select_wiley()
         self.assertTrue(self.app.supplements_var.get())
         self.assertEqual(str(self.app.supplements_check.cget("state")), "normal")
-        self.assertIn("Crossref", self.app.publisher_hint_var.get())
+        self.assertIn("文章页", self.app.publisher_hint_var.get())
         self.app.supplements_var.set(False)
         self.app._save_preferences()
         preferences = self.saved.call_args.args[0]

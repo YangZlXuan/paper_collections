@@ -1,7 +1,8 @@
 """Wiley TDM full-text PDF downloads, with public Crossref identity checks.
 
-Wiley TDM provides the full-text PDF. Supporting information uses ANIE filename
-patterns or Crossref records and is fetched without API tokens.
+Wiley TDM 提供正文 PDF；论文身份（标题、期刊、是否 Wiley）用 Crossref 元数据核验。
+补充材料不查 Crossref，一律从文章页读取链接，见
+:mod:`paper_downloader.wiley_supplements`。
 """
 from __future__ import annotations
 
@@ -157,12 +158,28 @@ def _metadata_endpoint(doi: str) -> str:
     return "https://api.crossref.org/works/" + quote(doi, safe="")
 
 
-def _allowed(url: str, *, pdf: bool, config: WileyConfig, supplement: bool = False) -> bool:
+def _supplement_article_url(doi: str) -> str:
+    """文章落地页；补充材料链接只能从这里读取。"""
+    return "https://onlinelibrary.wiley.com/doi/" + quote(doi, safe="/")
+
+
+def _allowed(url: str, *, pdf: bool, config: WileyConfig, supplement: bool = False,
+             article: bool = False) -> bool:
     try:
         parsed = urlsplit(url)
         if (parsed.scheme != "https" or parsed.port not in (None, 443)
-                or parsed.username is not None or parsed.password is not None
-                or (parsed.hostname or "").lower() not in (_SUPPLEMENT_HOSTS if supplement else _PDF_HOSTS if pdf else {_METADATA_HOST})):
+                or parsed.username is not None or parsed.password is not None):
+            return False
+        host = (parsed.hostname or "").lower()
+        if article:
+            allowed_hosts = {"onlinelibrary.wiley.com"}
+        elif supplement:
+            allowed_hosts = _SUPPLEMENT_HOSTS
+        elif pdf:
+            allowed_hosts = _PDF_HOSTS
+        else:
+            allowed_hosts = {_METADATA_HOST}
+        if host not in allowed_hosts:
             return False
         if config.api_key.strip() in unquote(url):
             return False
@@ -220,9 +237,11 @@ class _Client:
             "token has expired", "invalid_token", "invalid token",
         ))
 
-    def request(self, url: str, *, pdf: bool = False, supplement: bool = False, accept: str | None = None) -> requests.Response:
+    def request(self, url: str, *, pdf: bool = False, supplement: bool = False,
+                accept: str | None = None, article: bool = False) -> requests.Response:
         for redirect in range(7):
-            if not _allowed(url, pdf=pdf, config=self.config, supplement=supplement):
+            if not _allowed(url, pdf=pdf, config=self.config, supplement=supplement,
+                            article=article):
                 try:
                     host = urlsplit(url).hostname or "无效主机"
                 except ValueError:
@@ -257,7 +276,7 @@ class _Client:
                     response.close()
                     raise
                 status = response.status_code
-                service = "Wiley" if pdf or supplement else "Crossref"
+                service = "Wiley 文章页" if article else ("Wiley" if pdf or supplement else "Crossref")
                 if status in (401, 403) or (host == _API_HOST and status == 400):
                     try:
                         invalid_token = host == _API_HOST and not supplement and (status in (400, 401) or self._invalid_token(response))
@@ -266,6 +285,9 @@ class _Client:
                     if invalid_token:
                         self.stop_reason = f"Wiley TDM 认证或访问条件不满足（HTTP {status}），批次已停止。请检查 WileyKey、TDM 授权及机构网络。"
                         raise _BatchStopped(self.stop_reason)
+                    if article:
+                        # 文章页 403 通常是 Cloudflare 人机校验，浏览器会话可能通过。
+                        raise AccessDenied(f"Wiley 文章页拒绝访问（HTTP {status}），可能需要浏览器会话。")
                     if not pdf and not supplement:
                         self.stop_reason = f"Crossref 元数据访问受限（HTTP {status}），无法核验论文，批次已停止。"
                         raise _BatchStopped(self.stop_reason)
@@ -295,6 +317,8 @@ class _Client:
                     response.close()
                     if pdf or supplement:
                         raise AccessDenied("Wiley 返回 HTTP 404：论文不可用或当前机构无内容访问权限；该状态不能单独判断论文不存在。")
+                    if article:
+                        raise ValueError("Wiley 文章页返回 HTTP 404，无法读取补充材料链接。")
                     raise ValueError("Crossref 未找到该 DOI 的元数据（HTTP 404），无法核验论文。")
                 if status >= 400:
                     response.close()
@@ -466,48 +490,55 @@ def _si_session(client: _Client, doi: str, on_log: Callable[[str], None] | None 
     return result.session
 
 
-def _fetch_via_browser(client: _Client, candidates: list[dict], directory: Path,
-                       on_log: Callable[[str], None] | None = None,
-                       doi: str = "") -> dict:
-    """用浏览器会话下载 SI。
-
-    优先用文章页上的真实链接；页面上没有可解析的链接时，才退回调用方按 DOI 推断的
-    文件名。``candidates`` 可以为空——很多 Wiley 期刊的 SI 未在 Crossref 注册，
-    此时完全依赖页面发现。会话失效（403）时刷新一次再试。
-    """
+def _discover_via_browser(client: _Client, doi: str,
+                          on_log: Callable[[str], None] | None = None) -> tuple[list[list[dict]], dict]:
+    """带浏览器会话读取文章页，返回附件候选。"""
     from . import wiley_si_cf
 
-    doi = doi or (candidates[0].get("parent_doi", "") if candidates else "")
-    if not doi:
-        raise ValueError("缺少 DOI，无法获取补充材料。")
     session = _si_session(client, doi, on_log)
-
-    def attempt(current) -> dict:
-        try:
-            discovered = wiley_si_cf.discover(
-                current, doi, timeout=min(60.0, client.config.timeout))
-        except (OSError, requests.RequestException):
-            discovered = []
-        if discovered:
-            if on_log:
-                names = ", ".join(item["file"] for item in discovered[:3])
-                on_log(f"从文章页找到 {len(discovered)} 个附件（{names}）。")
-            return wiley_si_cf.fetch_attachment(current, discovered, directory, event=client.event)
-        if not candidates:
-            raise ValueError("文章页没有列出可下载的补充材料。")
-        if on_log:
-            on_log("文章页未列出附件链接，改按 DOI 推断文件名。")
-        return wiley_si_cf.fetch_attachment(current, candidates, directory, event=client.event)
-
     try:
-        return attempt(session)
+        discovered = wiley_si_cf.discover(session, doi, timeout=min(60.0, client.config.timeout))
     except AccessDenied:
         if on_log:
             on_log("SI 访问会话已失效，重新获取后重试。")
         from . import cf_session
 
         cf_session.clear(Path(client.config.si_session_path) if client.config.si_session_path else None)
-        return attempt(_si_session(client, doi, on_log))
+        session = _si_session(client, doi, on_log)
+        discovered = wiley_si_cf.discover(session, doi, timeout=min(60.0, client.config.timeout))
+    if on_log:
+        if discovered:
+            names = ", ".join(item["file"] for item in discovered[:3])
+            on_log(f"从文章页找到 {len(discovered)} 个附件（{names}）。")
+        else:
+            on_log("文章页没有列出可下载的补充材料。")
+    discovery = {"source": "Wiley 文章页（浏览器会话）", "url": _supplement_article_url(doi),
+                 "parent_doi": doi, "selected_total": len(discovered),
+                 "status": "complete" if discovered else "not_listed", "errors": [],
+                 "candidates": [{key: value for key, value in item.items() if key != "request_url"}
+                                for item in discovered]}
+    return [[item] for item in discovered], discovery
+
+
+def _fetch_via_browser(client: _Client, candidates: list[dict], directory: Path,
+                       on_log: Callable[[str], None] | None = None) -> dict:
+    """用浏览器会话下载已发现的候选。"""
+    from . import wiley_si_cf
+
+    doi = candidates[0].get("parent_doi", "") if candidates else ""
+    if not doi:
+        raise ValueError("缺少 DOI，无法获取补充材料。")
+    session = _si_session(client, doi, on_log)
+    try:
+        return wiley_si_cf.fetch_attachment(session, candidates, directory, event=client.event)
+    except AccessDenied:
+        if on_log:
+            on_log("SI 访问会话已失效，重新获取后重试。")
+        from . import cf_session
+
+        cf_session.clear(Path(client.config.si_session_path) if client.config.si_session_path else None)
+        return wiley_si_cf.fetch_attachment(_si_session(client, doi, on_log), candidates,
+                                            directory, event=client.event)
 
 
 def _process(client: _Client, reference: ArticleReference,
@@ -571,29 +602,53 @@ def _process(client: _Client, reference: ArticleReference,
             _save_manifest(path, record)
         if si_enabled:
             discovery_started = True
-            try:
-                groups, discovery = si.discover(client, doi, data["_crossref"])
-                record["supplement_discovery"] = discovery
-                result.supplements_total = len(groups)
-                record["supplements"] = [{key: value for key, value in group[0].items() if key != "request_url"}
-                                         for group in groups]
-                if discovery["status"] == "not_indexed":
-                    result.supplements_status = "not_indexed"
-                    record["errors"].append("Crossref 未检索到 SI 记录，不能据此确认论文没有附件；可打开文章页面人工查看。")
-                elif discovery["status"] == "failed":
-                    result.supplements_status = "discovery_failed"
-                else:
-                    result.supplements_status = "partial"
-                record["errors"].extend(discovery["errors"])
-                _save_manifest(path, record)
-            except (DownloadCancelled, _BatchStopped):
-                raise
-            except (AccessDenied, ValueError, OSError, requests.RequestException) as exc:
-                groups = []
+            groups, discovery = [], {"status": "not_attempted"}
+            if si_mode == "browser":
+                # 只有浏览器会话能读文章页；直连一定被 Cloudflare 拦下，省掉这次请求。
+                try:
+                    groups, discovery = _discover_via_browser(client, doi, on_log)
+                except (DownloadCancelled, _BatchStopped):
+                    raise
+                except (AccessDenied, ValueError, OSError, requests.RequestException) as exc:
+                    discovery = {"source": "Wiley 文章页（浏览器会话）", "status": "failed",
+                                 "url": _supplement_article_url(doi), "errors": [],
+                                 "error": _safe_error(exc, client.config)}
+            else:
+                try:
+                    groups, discovery = si.discover(client, doi)
+                except (DownloadCancelled, _BatchStopped):
+                    raise
+                except AccessDenied as exc:
+                    # 直连被 Cloudflare 拦下；auto 模式改用浏览器会话重读页面。
+                    if si_mode != "auto":
+                        raise
+                    if on_log:
+                        on_log(f"直连读取文章页被拒绝（{_safe_error(exc, client.config)}），改用浏览器会话。")
+                    try:
+                        groups, discovery = _discover_via_browser(client, doi, on_log)
+                    except (DownloadCancelled, _BatchStopped):
+                        raise
+                    except (AccessDenied, ValueError, OSError, requests.RequestException) as inner:
+                        discovery = {"source": "Wiley 文章页", "status": "failed",
+                                     "url": _supplement_article_url(doi), "errors": [],
+                                     "error": _safe_error(inner, client.config)}
+                except (ValueError, OSError, requests.RequestException) as exc:
+                    discovery = {"source": "Wiley 文章页", "status": "failed",
+                                 "url": _supplement_article_url(doi), "errors": [],
+                                 "error": _safe_error(exc, client.config)}
+            record["supplement_discovery"] = discovery
+            result.supplements_total = len(groups)
+            record["supplements"] = [{key: value for key, value in group[0].items() if key != "request_url"}
+                                     for group in groups]
+            if discovery["status"] == "failed":
                 result.supplements_status = "discovery_failed"
-                message = "补充材料发现失败: " + _safe_error(exc, client.config)
-                record["supplement_discovery"] = {"source": "Crossref REST + UNIXSD", "status": "failed", "error": message}
-                record["errors"].append(message)
+                record["errors"].append("补充材料发现失败: " + str(discovery.get("error", "")))
+            elif discovery["status"] == "not_listed":
+                result.supplements_status = "not_listed"
+                record["errors"].append("文章页没有列出补充材料；该论文可能确实没有附件。")
+            else:
+                result.supplements_status = "partial"
+            _save_manifest(path, record)
             old_assets = {asset.get("asset_key"): asset for asset in record["assets"].values() if asset.get("asset_key")}
             manual_total = 0
             for index, candidates in enumerate(groups):
@@ -641,36 +696,10 @@ def _process(client: _Client, reference: ArticleReference,
                     record["supplements"][index] = asset
                     record["assets"][asset["url"]] = asset
                 _save_manifest(path, record)
-            if not groups and si_mode in {"auto", "browser"}:
-                # Crossref 没有给出任何候选。很多 Wiley 期刊的 SI 根本没在 Crossref
-                # 注册（Advanced Functional Materials 就是如此），此时只能从文章页
-                # 发现；不补这一步的话，auto/browser 模式会直接判定「没有附件」。
-                try:
-                    asset = _fetch_via_browser(client, [], directory, on_log, doi=doi)
-                except (DownloadCancelled, _BatchStopped):
-                    raise
-                except (AccessDenied, ValueError, OSError, requests.RequestException) as exc:
-                    result.supplements_failed = 1
-                    result.supplements_status = "incomplete"
-                    record["errors"].append("补充材料: " + _safe_error(exc, client.config))
-                else:
-                    result.supplements_total = 1
-                    result.supplements_status = "complete"
-                    record["supplements"] = [{key: value for key, value in asset.items()
-                                              if key != "request_url"}]
-                    record["assets"][asset["url"]] = asset
-                    if asset["status"] == "exists":
-                        result.supplements_existing += 1
-                    else:
-                        result.supplements_downloaded += 1
-                    # 页面发现成功时，"Crossref 未检索到" 这条提示会误导用户。
-                    record["errors"] = [item for item in record["errors"]
-                                        if "Crossref 未检索到" not in item]
-                _save_manifest(path, record)
             if groups:
                 if manual_total:
                     record["errors"].append(f"有 {manual_total} 条关联附件记录需要人工确认或下载，来源链接见逐篇 JSON 清单。")
-                if not result.supplements_failed and discovery["status"] != "partial":
+                if not result.supplements_failed:
                     result.supplements_status = "manual_required" if manual_total else "complete"
         main_ok = main_status in {"success", "exists"}
         if main_ok and result.supplements_status in {"disabled", "complete"}:

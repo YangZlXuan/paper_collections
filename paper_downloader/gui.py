@@ -567,7 +567,7 @@ class DownloaderApp(tk.Tk):
         self.journal_var.set(ALL_JOURNALS)
         self.journal_combo.configure(values=[ALL_JOURNALS, *publisher.journals])
         if publisher.id == "wiley" and publisher.enabled:
-            self.publisher_hint_var.set(f"已收录 {len(publisher.journals)} 本期刊。ANIE 数字 DOI 按文件名下载 SI，其他 DOI 通过 Crossref 查找附件。")
+            self.publisher_hint_var.set(f"已收录 {len(publisher.journals)} 本期刊。补充材料从文章页读取链接，需要时可自动改用浏览器会话。")
             self.access_hint_var.set("WileyKey 自动读取，请求间隔至少 10 秒")
         elif publisher.id == "elsevier" and publisher.enabled:
             self.publisher_hint_var.set(f"已收录 {len(publisher.journals)} 本期刊。支持 DOI / PII 下载，自动读取 ElsevierKey；PDF 可用性取决于访问权限。")
